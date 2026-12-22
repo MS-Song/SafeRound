@@ -27,6 +27,7 @@ import type {
   PostingMode,
   RetentionDays,
   Room,
+  SavedAgentProfile,
   TokenExpiryOption,
 } from '../types/saferound';
 import {
@@ -40,6 +41,8 @@ import {
   AGENT_PRESET_META,
   buildAgentInviteBundle,
   buildInviteUrl,
+  normalizePublicBaseUrl,
+  resolveInviteOrigin,
   type AgentInvitePreset,
 } from '../security/relayBuilder';
 import { getRawEncryptedPreview } from '../security/cryptoStorage';
@@ -55,6 +58,8 @@ import {
 
 interface InviteLinkModalProps {
   room: Room;
+  publicBaseUrl?: string;
+  onUpdatePublicBaseUrl: (url: string) => void;
   onClose: () => void;
   onCreateToken: (expiry: TokenExpiryOption, label: string) => InviteToken;
   onRevokeToken: (tokenId: string) => void;
@@ -64,6 +69,8 @@ interface InviteLinkModalProps {
 
 export const InviteLinkModal: React.FC<InviteLinkModalProps> = ({
   room,
+  publicBaseUrl,
+  onUpdatePublicBaseUrl,
   onClose,
   onCreateToken,
   onRevokeToken,
@@ -73,16 +80,35 @@ export const InviteLinkModal: React.FC<InviteLinkModalProps> = ({
   const [expiry, setExpiry] = useState<TokenExpiryOption>('10m');
   const [label, setLabel] = useState('');
   const [agentPreset, setAgentPreset] = useState<AgentInvitePreset>('gemini');
+  const [urlDraft, setUrlDraft] = useState(publicBaseUrl ?? '');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedTokenId, setSelectedTokenId] = useState<string | null>(() => {
     const firstActive = room.inviteTokens.find((t) => isTokenActive(t));
     return firstActive?.id ?? null;
   });
 
+  const resolvedOrigin = resolveInviteOrigin(publicBaseUrl);
+
   const activeSelectedToken =
     room.inviteTokens.find((t) => t.id === selectedTokenId && isTokenActive(t)) ??
     room.inviteTokens.find((t) => isTokenActive(t)) ??
     null;
+
+  const handleSavePublicUrl = () => {
+    const trimmed = urlDraft.trim();
+    if (!trimmed) {
+      onUpdatePublicBaseUrl('');
+      setUrlDraft('');
+      return;
+    }
+    const normalized = normalizePublicBaseUrl(trimmed);
+    if (!normalized) {
+      onNotify('올바른 도메인 주소를 입력해 주세요. (예: https://chat.mydomain.com)');
+      return;
+    }
+    onUpdatePublicBaseUrl(normalized);
+    setUrlDraft(normalized);
+  };
 
   const handleGenerate = () => {
     const created = onCreateToken(
@@ -94,7 +120,7 @@ export const InviteLinkModal: React.FC<InviteLinkModalProps> = ({
   };
 
   const handleCopyUrl = async (tok: InviteToken) => {
-    const url = buildInviteUrl(room.id, tok.token);
+    const url = buildInviteUrl(room.id, tok.token, publicBaseUrl);
     try {
       await navigator.clipboard.writeText(url);
       setCopiedId(`url_${tok.id}`);
@@ -106,12 +132,16 @@ export const InviteLinkModal: React.FC<InviteLinkModalProps> = ({
   };
 
   const handleCopyBundle = async (tok: InviteToken) => {
-    const bundle = buildAgentInviteBundle(room, tok, agentPreset);
+    const bundle = buildAgentInviteBundle(room, tok, agentPreset, {
+      publicBaseUrl,
+    });
     try {
       await navigator.clipboard.writeText(bundle);
       setCopiedId(`bundle_${tok.id}`);
       onNotify(
-        `${AGENT_PRESET_META[agentPreset].label}용 초대 링크 + 합류 지침을 함께 복사했습니다.`
+        resolvedOrigin.isLocal
+          ? `${AGENT_PRESET_META[agentPreset].label}용 로컬 JSON 브리핑 전용 합류 지침을 복사했습니다.`
+          : `${AGENT_PRESET_META[agentPreset].label}용 초대 링크 + 합류 지침을 함께 복사했습니다.`
       );
       setTimeout(() => setCopiedId(null), 2000);
     } catch {
@@ -140,13 +170,55 @@ export const InviteLinkModal: React.FC<InviteLinkModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 text-xs text-slate-600 dark:text-slate-300 space-y-1">
-            <div className="font-semibold text-slate-900 dark:text-slate-100">
-              셋톡 방식 링크+지침 전달 · URL 해시(<code className="font-mono">#tok=</code>) 격리
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 text-xs text-slate-600 dark:text-slate-300 space-y-2.5">
+            {resolvedOrigin.isLocal ? (
+              <div className="space-y-1">
+                <div className="font-semibold text-amber-800 dark:text-amber-300">
+                  로컬 / Android 앱 환경 감지 (localhost) — JSON 브리핑 전용 모드 자동 적용
+                </div>
+                <p className="leading-relaxed">
+                  현재 앱 주소가 <code className="font-mono">{resolvedOrigin.origin}</code>이므로 외부 AI(피클·제미나이 등)가 링크에 직접 접속할 수 없습니다. 아래 지침은 <strong>localhost 링크를 생략한 로컬 JSON 브리핑 전용 합류 지침</strong>으로 자동 생성됩니다. 외부 서버에 배포한 주소가 있다면 아래에 입력해 링크 주소를 바꿀 수 있습니다.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  셋톡 방식 링크+지침 전달 · URL 해시(<code className="font-mono">#tok=</code>) 격리
+                </div>
+                <p className="leading-relaxed">
+                  발급된 토큰은 URL 해시(<code className="font-mono">#tok=...</code>)로만 전달되어 서버 로그와 Referer에 남지 않습니다. 현재 기준 주소: <code className="font-mono">{resolvedOrigin.origin}</code>
+                </p>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200 dark:border-slate-800">
+              <input
+                type="url"
+                value={urlDraft}
+                onChange={(e) => setUrlDraft(e.target.value)}
+                placeholder="외부 배포 주소 (선택, 예: https://saferound.mydomain.com)"
+                className="flex-1 min-w-[200px] rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleSavePublicUrl}
+                className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+              >
+                주소 저장
+              </button>
+              {publicBaseUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUrlDraft('');
+                    onUpdatePublicBaseUrl('');
+                  }}
+                  className="rounded-md px-2 py-1.5 text-xs font-medium text-slate-500 hover:text-red-600 dark:hover:text-red-400 whitespace-nowrap cursor-pointer"
+                >
+                  초기화
+                </button>
+              )}
             </div>
-            <p className="leading-relaxed">
-              발급된 토큰은 URL 해시(<code className="font-mono">#tok=...</code>)로만 전달되어 서버 로그와 Referer에 남지 않습니다. 아래 <strong>초대 링크 + 에이전트 지침</strong>을 그대로 복사해 제미나이·피클·뮤즈 등에 붙여넣으면 API 키 없이 바로 협업할 수 있습니다.
-            </p>
           </div>
 
           {/* Token generator form */}
@@ -234,7 +306,9 @@ export const InviteLinkModal: React.FC<InviteLinkModalProps> = ({
               </div>
 
               <pre className="max-h-48 overflow-auto rounded-md border border-blue-200 dark:border-blue-900 bg-white dark:bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200 whitespace-pre-wrap select-all">
-                {buildAgentInviteBundle(room, activeSelectedToken, agentPreset)}
+                {buildAgentInviteBundle(room, activeSelectedToken, agentPreset, {
+                  publicBaseUrl,
+                })}
               </pre>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -250,8 +324,10 @@ export const InviteLinkModal: React.FC<InviteLinkModalProps> = ({
                   )}
                   <span>
                     {copiedId === `bundle_${activeSelectedToken.id}`
-                      ? '링크+지침 복사됨'
-                      : '링크 + 에이전트 지침 함께 복사'}
+                      ? '합류 지침 복사됨'
+                      : resolvedOrigin.isLocal
+                        ? '로컬 JSON 합류 지침 복사'
+                        : '링크 + 에이전트 지침 함께 복사'}
                   </span>
                 </button>
                 <button
@@ -618,6 +694,7 @@ interface RoomSettingsModalProps {
   onPurgeExpiredNow: () => void;
   onRotateKey: () => void;
   onExportMessages: () => void;
+  onRequestDeleteRoom: () => void;
 }
 
 export const RoomSettingsModal: React.FC<RoomSettingsModalProps> = ({
@@ -628,6 +705,7 @@ export const RoomSettingsModal: React.FC<RoomSettingsModalProps> = ({
   onPurgeExpiredNow,
   onRotateKey,
   onExportMessages,
+  onRequestDeleteRoom,
 }) => {
   const [showCipherPreview, setShowCipherPreview] = useState(false);
   const rawPreview = showCipherPreview ? getRawEncryptedPreview() : null;
@@ -749,7 +827,7 @@ export const RoomSettingsModal: React.FC<RoomSettingsModalProps> = ({
             )}
           </div>
 
-          <div className="border-t border-slate-200 dark:border-slate-800 pt-4">
+          <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2">
             <button
               type="button"
               onClick={onExportMessages}
@@ -757,6 +835,18 @@ export const RoomSettingsModal: React.FC<RoomSettingsModalProps> = ({
             >
               <Download className="h-3.5 w-3.5" />
               <span>이 방 대화 내역 JSON 내보내기 (감사 로그 기록)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onRequestDeleteRoom();
+              }}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-300 dark:border-red-800/80 bg-red-50 dark:bg-red-950/40 px-4 py-2 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-950/70 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>이 채팅방 영구 삭제</span>
             </button>
           </div>
         </div>
@@ -771,17 +861,21 @@ export const RoomSettingsModal: React.FC<RoomSettingsModalProps> = ({
 
 interface CreateRoomModalProps {
   defaultHostNickname: string;
+  agentRoster: SavedAgentProfile[];
   onClose: () => void;
   onCreateRoom: (params: {
     hostNickname: string;
     name: string;
     description: string;
     retentionDays: RetentionDays;
+    selectedAgentIds: string[];
+    importMode: 'approved' | 'pending';
   }) => void;
 }
 
 export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({
   defaultHostNickname,
+  agentRoster,
   onClose,
   onCreateRoom,
 }) => {
@@ -789,6 +883,18 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [retentionDays, setRetentionDays] = useState<RetentionDays>(30);
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(() =>
+    agentRoster.map((a) => a.id)
+  );
+  const [importMode, setImportMode] = useState<'approved' | 'pending'>(
+    'approved'
+  );
+
+  const toggleAgent = (id: string) => {
+    setSelectedAgentIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -800,6 +906,8 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({
         description.trim() ||
         '초대 링크와 최소 권한 스코프로 보호되는 SafeRound 보안 협업방입니다.',
       retentionDays,
+      selectedAgentIds,
+      importMode,
     });
     onClose();
   };
@@ -808,7 +916,7 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl"
+        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4">
           <h2 className="text-base font-semibold text-slate-900 dark:text-white">
@@ -824,35 +932,37 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({
           </button>
         </div>
 
-        <div className="px-6 py-5 space-y-4">
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
-              내 닉네임 (회원가입 불필요)
-            </label>
-            <input
-              type="text"
-              required
-              maxLength={24}
-              value={hostNickname}
-              onChange={(e) => setHostNickname(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
-              placeholder="예: 김보안 (방장)"
-            />
-          </div>
+        <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                내 닉네임 (회원가입 불필요)
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={24}
+                value={hostNickname}
+                onChange={(e) => setHostNickname(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
+                placeholder="예: 김보안 (방장)"
+              />
+            </div>
 
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
-              채팅방 이름
-            </label>
-            <input
-              type="text"
-              required
-              maxLength={60}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
-              placeholder="예: 2026 금융 API 보안 감사 TF"
-            />
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                채팅방 이름
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={60}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
+                placeholder="예: 2026 금융 API 보안 감사 TF"
+              />
+            </div>
           </div>
 
           <div>
@@ -891,6 +1001,89 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({
             </div>
           </div>
 
+          {/* Batch Import from Global Agent Roster */}
+          {agentRoster.length > 0 && (
+            <div className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  내 에이전트 풀에서 자동 불러오기 ({selectedAgentIds.length}/{agentRoster.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedAgentIds(
+                      selectedAgentIds.length === agentRoster.length
+                        ? []
+                        : agentRoster.map((a) => a.id)
+                    )
+                  }
+                  className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  {selectedAgentIds.length === agentRoster.length
+                    ? '전체 해제'
+                    : '전체 선택'}
+                </button>
+              </div>
+
+              <div className="max-h-36 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800">
+                {agentRoster.map((agent) => (
+                  <label
+                    key={agent.id}
+                    className="flex items-center justify-between gap-2 px-3 py-2 text-xs cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={selectedAgentIds.includes(agent.id)}
+                        onChange={() => toggleAgent(agent.id)}
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                      />
+                      <span className="font-semibold text-slate-900 dark:text-white truncate">
+                        {agent.name}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {agent.providerLabel}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
+                      {CONTEXT_SCOPE_LABELS[agent.defaultPermissions.contextScope]}
+                    </span>
+                  </label>
+                ))}
+              </div>
+
+              {selectedAgentIds.length > 0 && (
+                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
+                  <span>불러온 에이전트 합류 상태:</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setImportMode('approved')}
+                      className={`rounded px-2 py-0.5 font-medium cursor-pointer ${
+                        importMode === 'approved'
+                          ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      즉시 승인 합류
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setImportMode('pending')}
+                      className={`rounded px-2 py-0.5 font-medium cursor-pointer ${
+                        importMode === 'pending'
+                          ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      대기실 보류
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -903,11 +1096,88 @@ export const CreateRoomModal: React.FC<CreateRoomModalProps> = ({
               type="submit"
               className="rounded-lg bg-slate-900 dark:bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
             >
-              암호화 방 즉시 생성
+              {selectedAgentIds.length > 0
+                ? `에이전트 ${selectedAgentIds.length}명과 방 생성`
+                : '암호화 방 즉시 생성'}
             </button>
           </div>
         </div>
       </form>
+    </div>
+  );
+};
+
+/* -------------------------------------------------------------------------- */
+/* 4.5. Dedicated Single Room Delete Confirmation Modal                       */
+/* -------------------------------------------------------------------------- */
+
+interface DeleteRoomConfirmModalProps {
+  room: Room;
+  isLastRoom: boolean;
+  onClose: () => void;
+  onConfirmDelete: (roomId: string) => void;
+}
+
+export const DeleteRoomConfirmModal: React.FC<DeleteRoomConfirmModalProps> = ({
+  room,
+  isLastRoom,
+  onClose,
+  onConfirmDelete,
+}) => {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
+      <div className="w-full max-w-md rounded-xl border border-red-300 dark:border-red-900 bg-white dark:bg-slate-900 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+          <div className="flex items-center gap-2 text-red-700 dark:text-red-400">
+            <Trash2 className="h-4 w-4" />
+            <h2 className="text-base font-semibold">채팅방 영구 삭제</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            aria-label="닫기"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="px-6 py-5 space-y-4 text-xs text-slate-600 dark:text-slate-300">
+          <p className="text-sm font-semibold text-slate-900 dark:text-white">
+            &ldquo;{room.name}&rdquo; 방을 삭제하시겠습니까?
+          </p>
+          <div className="rounded-lg border border-red-200 dark:border-red-900/80 bg-red-50 dark:bg-red-950/40 p-3 text-red-900 dark:text-red-200 leading-relaxed">
+            이 방의 메시지 <strong>{room.messages.length}건</strong>, 발급된 초대 토큰{' '}
+            <strong>{room.inviteTokens.length}개</strong>, 감사 로그가 암호화 볼트에서 즉시 영구 삭제됩니다.
+            {isLastRoom && (
+              <span>
+                {' '}마지막 남은 방이므로 삭제 후 새 빈 보안 방이 자동 생성됩니다(내 에이전트 풀은 유지됩니다).
+              </span>
+            )}
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              취소
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onConfirmDelete(room.id);
+                onClose();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>영구 삭제</span>
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   );
 };

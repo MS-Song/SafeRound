@@ -244,5 +244,45 @@ export function createInitialSeedStore(): SafeRoundStore {
     hostNickname: '나 (방장)',
     activeRoomId: roomId,
     rooms: [primaryRoom],
+    agentRoster: createDefaultAgentRoster(),
   };
+}
+
+export function createDefaultAgentRoster() {
+  const nowIso = new Date().toISOString();
+  return [
+    {
+      id: 'roster_pickle',
+      name: '피클',
+      providerLabel: 'Pickle Agent',
+      defaultPermissions: {
+        contextScope: 'recent_5' as const,
+        attachmentAccess: 'block' as const,
+        postingMode: 'direct' as const,
+      },
+      createdAt: nowIso,
+    },
+    {
+      id: 'roster_gemini',
+      name: '제미나이',
+      providerLabel: 'Gemini Agent',
+      defaultPermissions: {
+        contextScope: 'recent_5' as const,
+        attachmentAccess: 'block' as const,
+        postingMode: 'review_required' as const,
+      },
+      createdAt: nowIso,
+    },
+    {
+      id: 'roster_muse',
+      name: '뮤즈',
+      providerLabel: 'Muse Creative AI',
+      defaultPermissions: {
+        contextScope: 'recent_5' as const,
+        attachmentAccess: 'block' as const,
+        postingMode: 'review_required' as const,
+      },
+      createdAt: nowIso,
+    },
+  ];
 }

@@ -33,6 +33,7 @@ export type RightPanelTab = 'bridge' | 'audit';
 
 interface RightSecurityPanelProps {
   room: Room;
+  publicBaseUrl?: string;
   activeTab: RightPanelTab;
   onChangeTab: (tab: RightPanelTab) => void;
   selectedAgentId: string;
@@ -49,6 +50,7 @@ interface RightSecurityPanelProps {
 
 export const RightSecurityPanel: React.FC<RightSecurityPanelProps> = ({
   room,
+  publicBaseUrl,
   activeTab,
   onChangeTab,
   selectedAgentId,
@@ -98,8 +100,8 @@ export const RightSecurityPanel: React.FC<RightSecurityPanelProps> = ({
 
   const handshakeSpec = useMemo(() => {
     const activeTok = room.inviteTokens.find((t) => isTokenActive(t));
-    return buildLinkHandshakeSpec(room, activeTok);
-  }, [room]);
+    return buildLinkHandshakeSpec(room, activeTok, publicBaseUrl);
+  }, [room, publicBaseUrl]);
 
   const responseFindings = useMemo(
     () =>

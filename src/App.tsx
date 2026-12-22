@@ -20,10 +20,14 @@ import {
   type Room,
   type SafeRelayCard,
   type SafeRoundStore,
+  type SavedAgentProfile,
   type ThemeMode,
   type TokenExpiryOption,
 } from './types/saferound';
-import { createInitialSeedStore } from './data/initialSeed';
+import {
+  createDefaultAgentRoster,
+  createInitialSeedStore,
+} from './data/initialSeed';
 import {
   encryptAndSaveVault,
   loadAndDecryptVault,
@@ -45,11 +49,13 @@ import {
 } from './components/RightSecurityPanel';
 import {
   CreateRoomModal,
+  DeleteRoomConfirmModal,
   DestructModal,
   InviteLinkModal,
   ParticipantModal,
   RoomSettingsModal,
 } from './components/SecurityModals';
+import { AgentRosterModal } from './components/AgentRosterModal';
 import { JoinHandshakeView } from './components/JoinHandshakeView';
 import { OfflineIndicator } from './components/PWAControls';
 
@@ -160,6 +166,8 @@ export default function App() {
   const [showRoomSettings, setShowRoomSettings] = useState(false);
   const [showCreateRoom, setShowCreateRoom] = useState(false);
   const [showDestructModal, setShowDestructModal] = useState(false);
+  const [showAgentRoster, setShowAgentRoster] = useState(false);
+  const [roomToDeleteId, setRoomToDeleteId] = useState<string | null>(null);
   const [focusedParticipantId, setFocusedParticipantId] = useState<
     string | null
   >(null);
@@ -219,7 +227,16 @@ export default function App() {
         const cleanedRooms = initialStore.rooms.map(
           (r) => purgeExpiredRoomMessages(r).room
         );
-        initialStore = { ...initialStore, rooms: cleanedRooms };
+        const migratedRoster =
+          Array.isArray(initialStore.agentRoster) &&
+          initialStore.agentRoster.length > 0
+            ? initialStore.agentRoster
+            : createDefaultAgentRoster();
+        initialStore = {
+          ...initialStore,
+          rooms: cleanedRooms,
+          agentRoster: migratedRoster,
+        };
       }
 
       const meta = await encryptAndSaveVault(initialStore);
@@ -293,14 +310,52 @@ export default function App() {
     notify(`닉네임이 "${newName}"(으)로 변경되었습니다.`);
   };
 
+  const handleUpdatePublicBaseUrl = (url: string) => {
+    persistStore((prev) => ({
+      ...prev,
+      publicBaseUrl: url || undefined,
+    }));
+    notify(
+      url
+        ? `외부 초대 기준 주소를 "${url}"(으)로 저장했습니다.`
+        : '외부 초대 기준 주소를 초기화했습니다 (로컬 자동 감지 모드).'
+    );
+  };
+
   const handleCreateRoom = (params: {
     hostNickname: string;
     name: string;
     description: string;
     retentionDays: RetentionDays;
+    selectedAgentIds: string[];
+    importMode: 'approved' | 'pending';
   }) => {
     const nowIso = new Date().toISOString();
     const roomId = generateId('sr');
+    const selectedProfiles = (store?.agentRoster ?? []).filter((a) =>
+      params.selectedAgentIds.includes(a.id)
+    );
+
+    const importedParticipants: Participant[] = selectedProfiles.map(
+      (profile) => ({
+        id: generateId('p_agent'),
+        name: profile.name,
+        handle: profile.name,
+        kind: 'agent',
+        role: 'member',
+        status: params.importMode,
+        providerLabel: profile.providerLabel,
+        joinedAt: nowIso,
+        requestedAt: params.importMode === 'pending' ? nowIso : undefined,
+        permissions: { ...profile.defaultPermissions },
+      })
+    );
+
+    const importedSummary =
+      importedParticipants.length > 0
+        ? ` 내 에이전트 풀에서 ${importedParticipants.map((p) => p.name).join(', ')} (${importedParticipants.length}명)을 ${params.importMode === 'approved' ? '즉시 승인' : '대기실 보류'} 상태로 불러왔습니다.`
+        : ' 보안 초대 링크를 발급하거나 에이전트 풀에서 에이전트를 불러와 협업을 시작하세요.';
+
     const newRoom: Room = {
       id: roomId,
       name: params.name,
@@ -323,6 +378,7 @@ export default function App() {
             postingMode: 'direct',
           },
         },
+        ...importedParticipants,
       ],
       messages: [
         {
@@ -331,7 +387,7 @@ export default function App() {
           senderId: 'system',
           senderName: '시스템',
           senderKind: 'system',
-          content: `보안 채팅방 "${params.name}"이(가) AES-256-GCM 로컬 암호화 상태로 생성되었습니다. 보안 초대 링크를 발급해 사람이나 AI 에이전트를 초대하세요.`,
+          content: `보안 채팅방 "${params.name}"이(가) AES-256-GCM 로컬 암호화 상태로 생성되었습니다.${importedSummary}`,
           createdAt: nowIso,
           mentions: [],
         },
@@ -346,7 +402,7 @@ export default function App() {
           action: '새 보안 채팅방 생성',
           actor: params.hostNickname,
           target: params.name,
-          detail: `무가입 로컬 세션 생성 · 보관 기간 ${params.retentionDays}일 · AES-256-GCM 활성화`,
+          detail: `무가입 로컬 세션 생성 · 보관 기간 ${params.retentionDays}일 · 에이전트 풀 불러오기 ${importedParticipants.length}명`,
         }),
       ],
     };
@@ -357,7 +413,109 @@ export default function App() {
       activeRoomId: roomId,
       rooms: [newRoom, ...prev.rooms],
     }));
-    notify(`"${params.name}" 보안 채팅방이 생성되었습니다.`);
+    notify(
+      importedParticipants.length > 0
+        ? `"${params.name}" 방을 생성하고 에이전트 ${importedParticipants.length}명을 불러왔습니다.`
+        : `"${params.name}" 보안 채팅방이 생성되었습니다.`
+    );
+  };
+
+  /* --------------------- Global Agent Roster Actions ----------------------- */
+
+  const handleAddRosterAgent = (profile: {
+    name: string;
+    providerLabel: string;
+    defaultPermissions: AgentPermissions;
+  }) => {
+    const newProfile: SavedAgentProfile = {
+      id: generateId('roster'),
+      name: profile.name,
+      providerLabel: profile.providerLabel,
+      defaultPermissions: { ...profile.defaultPermissions },
+      createdAt: new Date().toISOString(),
+    };
+    persistStore((prev) => ({
+      ...prev,
+      agentRoster: [...prev.agentRoster, newProfile],
+    }));
+    notify(`"${profile.name}" 에이전트를 내 에이전트 풀에 저장했습니다.`);
+  };
+
+  const handleRemoveRosterAgent = (profileId: string) => {
+    const target = store?.agentRoster.find((a) => a.id === profileId);
+    persistStore((prev) => ({
+      ...prev,
+      agentRoster: prev.agentRoster.filter((a) => a.id !== profileId),
+    }));
+    if (target) {
+      notify(`"${target.name}"을(를) 내 에이전트 풀에서 제거했습니다.`);
+    }
+  };
+
+  const handleBatchImportAgentsToRoom = (
+    profileIds: string[],
+    mode: 'approved' | 'pending'
+  ) => {
+    if (!store || !activeRoom || profileIds.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const existingNames = new Set(
+      activeRoom.participants
+        .filter((p) => p.status !== 'revoked')
+        .map((p) => p.name)
+    );
+    const profilesToImport = store.agentRoster.filter(
+      (a) => profileIds.includes(a.id) && !existingNames.has(a.name)
+    );
+    if (profilesToImport.length === 0) return;
+
+    const newParticipants: Participant[] = profilesToImport.map((profile) => ({
+      id: generateId('p_agent'),
+      name: profile.name,
+      handle: profile.name,
+      kind: 'agent',
+      role: 'member',
+      status: mode,
+      providerLabel: profile.providerLabel,
+      joinedAt: nowIso,
+      requestedAt: mode === 'pending' ? nowIso : undefined,
+      permissions: { ...profile.defaultPermissions },
+    }));
+
+    const namesText = newParticipants.map((p) => p.name).join(', ');
+
+    updateActiveRoom((room, hostName) => ({
+      ...room,
+      participants: [...room.participants, ...newParticipants],
+      messages: [
+        ...room.messages,
+        {
+          id: generateId('sys'),
+          roomId: room.id,
+          senderId: 'system',
+          senderName: '시스템',
+          senderKind: 'system',
+          content: `에이전트 풀에서 ${namesText} (${newParticipants.length}명)을 ${mode === 'approved' ? '최소 권한으로 일괄 합류' : '입장 승인 대기실로 일괄 등록'}했습니다.`,
+          createdAt: nowIso,
+          mentions: [],
+        },
+      ],
+      auditLogs: [
+        ...room.auditLogs,
+        createAuditEntry({
+          roomId: room.id,
+          category: 'access',
+          severity: 'info',
+          action: '에이전트 풀 일괄 불러오기',
+          actor: hostName,
+          target: namesText,
+          detail: `${newParticipants.length}명의 에이전트를 ${mode === 'approved' ? '즉시 승인' : '승인 대기실'} 상태로 방에 불러왔습니다.`,
+        }),
+      ],
+    }));
+
+    notify(
+      `${namesText} (${newParticipants.length}명)을 현재 방으로 불러왔습니다.`
+    );
   };
 
   /* --------------------------- Messaging Actions --------------------------- */
@@ -728,13 +886,16 @@ export default function App() {
     perms: AgentPermissions
   ) => {
     const nowIso = new Date().toISOString();
-    updateActiveRoom((room, hostName) => {
-      const target = room.participants.find((p) => p.id === participantId);
-      if (!target) return room;
+    persistStore((prev) => {
+      const currentRoom = prev.rooms.find((r) => r.id === prev.activeRoomId);
+      const target = currentRoom?.participants.find(
+        (p) => p.id === participantId
+      );
+      if (!currentRoom || !target) return prev;
 
       const sysMsg: ChatMessage = {
         id: generateId('sys'),
-        roomId: room.id,
+        roomId: currentRoom.id,
         senderId: 'system',
         senderName: '시스템',
         senderKind: 'system',
@@ -743,29 +904,59 @@ export default function App() {
         mentions: [],
       };
 
+      // Also save approved AI agent into global roster if not already saved
+      const shouldAddToRoster =
+        target.kind === 'agent' &&
+        !prev.agentRoster.some((a) => a.name === target.name);
+      const nextRoster: SavedAgentProfile[] = shouldAddToRoster
+        ? [
+            ...prev.agentRoster,
+            {
+              id: generateId('roster'),
+              name: target.name,
+              providerLabel: target.providerLabel || 'AI Agent',
+              defaultPermissions: { ...perms },
+              createdAt: nowIso,
+            },
+          ]
+        : prev.agentRoster;
+
       return {
-        ...room,
-        participants: room.participants.map((p) =>
-          p.id === participantId
-            ? { ...p, status: 'approved', permissions: perms, joinedAt: nowIso }
-            : p
+        ...prev,
+        agentRoster: nextRoster,
+        rooms: prev.rooms.map((room) =>
+          room.id === prev.activeRoomId
+            ? {
+                ...room,
+                participants: room.participants.map((p) =>
+                  p.id === participantId
+                    ? {
+                        ...p,
+                        status: 'approved',
+                        permissions: perms,
+                        joinedAt: nowIso,
+                      }
+                    : p
+                ),
+                messages: [...room.messages, sysMsg],
+                auditLogs: [
+                  ...room.auditLogs,
+                  createAuditEntry({
+                    roomId: room.id,
+                    category: 'access',
+                    severity: 'info',
+                    action: '참여자 입장 승인 및 최소 권한 부여',
+                    actor: prev.hostNickname,
+                    target: target.name,
+                    detail: `범위: ${CONTEXT_SCOPE_LABELS[perms.contextScope]} · 첨부: ${ATTACHMENT_ACCESS_LABELS[perms.attachmentAccess]} · 작성: ${POSTING_MODE_LABELS[perms.postingMode]}`,
+                  }),
+                ],
+              }
+            : room
         ),
-        messages: [...room.messages, sysMsg],
-        auditLogs: [
-          ...room.auditLogs,
-          createAuditEntry({
-            roomId: room.id,
-            category: 'access',
-            severity: 'info',
-            action: '참여자 입장 승인 및 최소 권한 부여',
-            actor: hostName,
-            target: target.name,
-            detail: `범위: ${CONTEXT_SCOPE_LABELS[perms.contextScope]} · 첨부: ${ATTACHMENT_ACCESS_LABELS[perms.attachmentAccess]} · 작성: ${POSTING_MODE_LABELS[perms.postingMode]}`,
-          }),
-        ],
       };
     });
-    notify('입장이 승인되었습니다. 최소 권한 스코프가 즉시 적용됩니다.');
+    notify('입장이 승인되었으며, 새 방에서도 불러올 수 있도록 에이전트 풀에 반영되었습니다.');
   };
 
   const handleRejectPending = (participantId: string) => {
@@ -1000,15 +1191,80 @@ export default function App() {
 
   /* -------------------- Room Destruct & Session Shred ---------------------- */
 
-  const handleDestroyCurrentRoom = () => {
-    if (!store || !activeRoom || store.rooms.length <= 1) return;
-    const remaining = store.rooms.filter((r) => r.id !== activeRoom.id);
+  const handleDeleteRoom = (targetRoomId: string) => {
+    if (!store) return;
+    const targetRoom = store.rooms.find((r) => r.id === targetRoomId);
+    if (!targetRoom) return;
+
+    const remaining = store.rooms.filter((r) => r.id !== targetRoomId);
+    if (remaining.length > 0) {
+      persistStore((prev) => ({
+        ...prev,
+        activeRoomId:
+          prev.activeRoomId === targetRoomId
+            ? remaining[0].id
+            : prev.activeRoomId,
+        rooms: remaining,
+      }));
+      notify(`"${targetRoom.name}" 방과 모든 초대 토큰이 영구 삭제되었습니다.`);
+      return;
+    }
+
+    // Deleting the last remaining room: replace with a fresh clean room while preserving agentRoster
+    const nowIso = new Date().toISOString();
+    const freshRoomId = generateId('sr');
+    const nickname = store.hostNickname || '나 (방장)';
+    const freshRoom: Room = {
+      id: freshRoomId,
+      name: '새 보안 협업방',
+      description:
+        '이전 방이 영구 삭제된 후 생성된 새 보안 방입니다. 좌측 "풀 불러오기"로 저장된 에이전트를 바로 불러올 수 있습니다.',
+      createdAt: nowIso,
+      retentionDays: 30,
+      participants: [
+        {
+          id: 'p_host_me',
+          name: nickname,
+          handle: nickname,
+          kind: 'human',
+          role: 'host',
+          status: 'approved',
+          providerLabel: '방장',
+          joinedAt: nowIso,
+          permissions: {
+            contextScope: 'all',
+            attachmentAccess: 'allow',
+            postingMode: 'direct',
+          },
+        },
+      ],
+      messages: [],
+      pendingReviews: [],
+      inviteTokens: [],
+      auditLogs: [
+        createAuditEntry({
+          roomId: freshRoomId,
+          category: 'security',
+          severity: 'warning',
+          action: '기존 방 영구 삭제 후 새 방 초기화',
+          actor: nickname,
+          target: targetRoom.name,
+          detail: `"${targetRoom.name}" 방을 삭제하고 새 빈 보안 방으로 전환했습니다.`,
+        }),
+      ],
+    };
+
     persistStore((prev) => ({
       ...prev,
-      activeRoomId: remaining[0].id,
-      rooms: remaining,
+      activeRoomId: freshRoomId,
+      rooms: [freshRoom],
     }));
-    notify(`"${activeRoom.name}" 방과 모든 토큰이 영구 폭파되었습니다.`);
+    notify(`"${targetRoom.name}" 방을 삭제하고 새 빈 방으로 전환했습니다.`);
+  };
+
+  const handleDestroyCurrentRoom = () => {
+    if (!activeRoom) return;
+    handleDeleteRoom(activeRoom.id);
   };
 
   const handleShredAllSessions = async (resetToSample: boolean) => {
@@ -1025,6 +1281,7 @@ export default function App() {
         version: 1,
         hostNickname: nickname,
         activeRoomId: roomId,
+        agentRoster: createDefaultAgentRoster(),
         rooms: [
           {
             id: roomId,
@@ -1114,6 +1371,7 @@ export default function App() {
           rooms={store.rooms}
           activeRoom={activeRoom}
           hostNickname={store.hostNickname}
+          rosterCount={store.agentRoster.length}
           theme={theme}
           onToggleTheme={() =>
             setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
@@ -1123,6 +1381,8 @@ export default function App() {
             setBridgeTriggerMsgId(undefined);
           }}
           onOpenCreateRoom={() => setShowCreateRoom(true)}
+          onRequestDeleteRoom={(room) => setRoomToDeleteId(room.id)}
+          onOpenAgentRoster={() => setShowAgentRoster(true)}
           onUpdateHostNickname={handleUpdateHostNickname}
           onSelectParticipant={(p) => setFocusedParticipantId(p.id)}
           onOpenApproveModal={(p) => setFocusedParticipantId(p.id)}
@@ -1142,6 +1402,7 @@ export default function App() {
               rooms={store.rooms}
               activeRoom={activeRoom}
               hostNickname={store.hostNickname}
+              rosterCount={store.agentRoster.length}
               theme={theme}
               onToggleTheme={() =>
                 setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
@@ -1153,6 +1414,14 @@ export default function App() {
               onOpenCreateRoom={() => {
                 setMobileSidebarOpen(false);
                 setShowCreateRoom(true);
+              }}
+              onRequestDeleteRoom={(room) => {
+                setMobileSidebarOpen(false);
+                setRoomToDeleteId(room.id);
+              }}
+              onOpenAgentRoster={() => {
+                setMobileSidebarOpen(false);
+                setShowAgentRoster(true);
               }}
               onUpdateHostNickname={handleUpdateHostNickname}
               onSelectParticipant={(p) => {
@@ -1194,6 +1463,7 @@ export default function App() {
       <div className="hidden xl:block xl:w-[392px] xl:shrink-0 h-full">
         <RightSecurityPanel
           room={activeRoom}
+          publicBaseUrl={store.publicBaseUrl}
           activeTab={rightTab}
           onChangeTab={setRightTab}
           selectedAgentId={bridgeAgentId}
@@ -1218,6 +1488,7 @@ export default function App() {
           <div className="relative z-10 h-full w-[392px] max-w-[92vw]">
             <RightSecurityPanel
               room={activeRoom}
+              publicBaseUrl={store.publicBaseUrl}
               activeTab={rightTab}
               onChangeTab={setRightTab}
               selectedAgentId={bridgeAgentId}
@@ -1245,6 +1516,8 @@ export default function App() {
       {showInviteModal && (
         <InviteLinkModal
           room={activeRoom}
+          publicBaseUrl={store.publicBaseUrl}
+          onUpdatePublicBaseUrl={handleUpdatePublicBaseUrl}
           onClose={() => setShowInviteModal(false)}
           onCreateToken={handleCreateToken}
           onRevokeToken={handleRevokeToken}
@@ -1276,21 +1549,53 @@ export default function App() {
           onPurgeExpiredNow={handlePurgeExpiredNow}
           onRotateKey={handleRotateKey}
           onExportMessages={handleExportMessages}
+          onRequestDeleteRoom={() => setRoomToDeleteId(activeRoom.id)}
         />
       )}
 
       {showCreateRoom && (
         <CreateRoomModal
           defaultHostNickname={store.hostNickname}
+          agentRoster={store.agentRoster}
           onClose={() => setShowCreateRoom(false)}
           onCreateRoom={handleCreateRoom}
         />
       )}
 
+      {showAgentRoster && (
+        <AgentRosterModal
+          activeRoom={activeRoom}
+          roster={store.agentRoster}
+          publicBaseUrl={store.publicBaseUrl}
+          onClose={() => setShowAgentRoster(false)}
+          onAddRosterAgent={handleAddRosterAgent}
+          onRemoveRosterAgent={handleRemoveRosterAgent}
+          onBatchImportToRoom={handleBatchImportAgentsToRoom}
+          onEnsureActiveToken={() =>
+            handleCreateToken('1h', '다중 에이전트 일괄 초대')
+          }
+          onNotify={notify}
+        />
+      )}
+
+      {roomToDeleteId &&
+        (() => {
+          const targetRoom = store.rooms.find((r) => r.id === roomToDeleteId);
+          if (!targetRoom) return null;
+          return (
+            <DeleteRoomConfirmModal
+              room={targetRoom}
+              isLastRoom={store.rooms.length <= 1}
+              onClose={() => setRoomToDeleteId(null)}
+              onConfirmDelete={handleDeleteRoom}
+            />
+          );
+        })()}
+
       {showDestructModal && (
         <DestructModal
           roomName={activeRoom.name}
-          canDeleteSingleRoom={store.rooms.length > 1}
+          canDeleteSingleRoom={true}
           onClose={() => setShowDestructModal(false)}
           onDestroyCurrentRoom={handleDestroyCurrentRoom}
           onShredAllSessions={handleShredAllSessions}

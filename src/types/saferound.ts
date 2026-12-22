@@ -133,11 +133,21 @@ export interface EncryptedVaultMeta {
   webCryptoActive: boolean;
 }
 
+export interface SavedAgentProfile {
+  id: string;
+  name: string;
+  providerLabel: string;
+  defaultPermissions: AgentPermissions;
+  createdAt: string;
+}
+
 export interface SafeRoundStore {
   version: number;
   hostNickname: string;
   activeRoomId: string;
   rooms: Room[];
+  agentRoster: SavedAgentProfile[];
+  publicBaseUrl?: string;
 }
 
 export const DEFAULT_AGENT_PERMISSIONS: AgentPermissions = {
