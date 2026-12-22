@@ -1,4 +1,4 @@
-name: Build, Release ZIP, Docker Hub & Deploy SafeRound
+name: Build, Release ZIP & APK, Docker Hub & Deploy SafeRound
 
 on:
   push:
@@ -37,7 +37,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Install dependencies
         run: |
@@ -83,9 +83,111 @@ jobs:
           path: release-assets/
           retention-days: 30
 
-  release:
-    name: Create GitHub Release (ZIP + SHA256)
+  android-apk:
+    name: Build Android APK (Capacitor Offline App)
     needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: saferound-dist
+          path: dist/
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps --no-audit --no-fund
+          fi
+
+      - name: Generate & sync Capacitor Android project
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+          # Apply SafeRound brand icon across Android launcher mipmaps
+          if [ -f public/pwa-192x192.png ]; then
+            for dir in android/app/src/main/res/mipmap-mdpi android/app/src/main/res/mipmap-hdpi android/app/src/main/res/mipmap-xhdpi android/app/src/main/res/mipmap-xxhdpi android/app/src/main/res/mipmap-xxxhdpi; do
+              if [ -d "$dir" ]; then
+                cp public/pwa-192x192.png "$dir/ic_launcher.png"
+                cp public/pwa-192x192.png "$dir/ic_launcher_round.png"
+                cp public/pwa-192x192.png "$dir/ic_launcher_foreground.png"
+              fi
+            done
+          fi
+
+      - name: Build Android APK
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p apk-assets
+          chmod +x android/gradlew
+
+          # Always build a ready-to-install sideloadable Debug APK
+          (cd android && ./gradlew assembleDebug --no-daemon)
+          DEBUG_APK="saferound-${RELEASE_TAG}-debug.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "apk-assets/${DEBUG_APK}"
+
+          # Optionally build & sign a Release APK if signing secrets are configured
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
+            (cd android && ./gradlew assembleRelease --no-daemon)
+
+            BUILD_TOOLS_DIR="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+            UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+            ALIGNED_APK="/tmp/saferound-aligned.apk"
+            RELEASE_APK="apk-assets/saferound-${RELEASE_TAG}-release.apk"
+
+            "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks /tmp/release.keystore \
+              --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
+              --out "$RELEASE_APK" \
+              "$ALIGNED_APK"
+            rm -f /tmp/release.keystore "$ALIGNED_APK"
+          fi
+
+          (cd apk-assets && sha256sum *.apk > SHA256SUMS-apk.txt)
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saferound-android-apk
+          path: apk-assets/
+          retention-days: 30
+
+  release:
+    name: Create GitHub Release (ZIP + Android APK)
+    needs: [build, android-apk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -99,17 +201,22 @@ jobs:
           name: saferound-release-zip
           path: release-assets/
 
-      - name: Publish GitHub Release with static ZIP
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: saferound-android-apk
+          path: apk-assets/
+
+      - name: Publish GitHub Release with ZIP & APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
-          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
         run: |
           gh release create "$RELEASE_TAG" \
-            "release-assets/${ZIP_NAME}" \
-            "release-assets/SHA256SUMS.txt" \
+            release-assets/* \
+            apk-assets/* \
             --title "SafeRound ${RELEASE_TAG}" \
-            --notes "SafeRound 정적 HTML/PWA 빌드 릴리스입니다. 압축 해제 후 Nginx/Caddy 등으로 바로 정적 서빙할 수 있습니다."
+            --notes "SafeRound 정적 HTML/PWA ZIP 패키지 및 오프라인 실행 지원 안드로이드 APK(Capacitor) 릴리스입니다."
 
   docker:
     name: Build & Push Docker Image to Docker Hub
