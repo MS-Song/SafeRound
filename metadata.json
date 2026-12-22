@@ -1,0 +1,6 @@
+{
+  "name": "SafeRound (세이프 라운드)",
+  "description": "Zero-Trust 보안 원칙과 최소 권한 스코프, AES-GCM 클라이언트 암호화를 적용한 초경량 웹/PWA 멀티 에이전트 협업 채팅 앱",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

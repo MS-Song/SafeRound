@@ -1,0 +1,221 @@
+name: Build, Release ZIP, Docker Hub & Deploy SafeRound
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: '사용할 GitHub Environment 이름'
+        required: false
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - prod
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Static HTML/PWA & Package ZIP
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Build static dist (HTML/JS/CSS/PWA)
+        run: npm run build
+
+      - name: Generate release metadata & ZIP archive
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          STAMP="$(date -u +%Y.%m.%d-%H%M)"
+          RELEASE_TAG="v${STAMP}-${SHORT_SHA}"
+          ZIP_NAME="saferound-static-${RELEASE_TAG}.zip"
+
+          mkdir -p release-assets
+          (cd dist && zip -r "../release-assets/${ZIP_NAME}" .)
+          (cd release-assets && sha256sum "${ZIP_NAME}" > SHA256SUMS.txt)
+
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload static dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saferound-dist
+          path: dist/
+          retention-days: 7
+
+      - name: Upload release ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saferound-release-zip
+          path: release-assets/
+          retention-days: 30
+
+  release:
+    name: Create GitHub Release (ZIP + SHA256)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release ZIP artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: saferound-release-zip
+          path: release-assets/
+
+      - name: Publish GitHub Release with static ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            "release-assets/${ZIP_NAME}" \
+            "release-assets/SHA256SUMS.txt" \
+            --title "SafeRound ${RELEASE_TAG}" \
+            --notes "SafeRound 정적 HTML/PWA 빌드 릴리스입니다. 압축 해제 후 Nginx/Caddy 등으로 바로 정적 서빙할 수 있습니다."
+
+  docker:
+    name: Build & Push Docker Image to Docker Hub
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Docker Hub secrets
+        id: check_docker
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_REPO: ${{ secrets.DOCKERHUB_REPO }}
+        run: |
+          REPO_NAME="${DOCKERHUB_REPO:-saferound}"
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+            echo "image=${DOCKERHUB_USERNAME}/${REPO_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "image=local/saferound" >> "$GITHUB_OUTPUT"
+            echo "DOCKERHUB_USERNAME / DOCKERHUB_TOKEN 시크릿이 미등록되어 Docker 빌드 검증(push 생략)만 수행합니다."
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.check_docker.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ steps.check_docker.outputs.push == 'true' }}
+          tags: |
+            ${{ steps.check_docker.outputs.image }}:latest
+            ${{ steps.check_docker.outputs.image }}:${{ needs.build.outputs.release_tag }}
+            ${{ steps.check_docker.outputs.image }}:sha-${{ needs.build.outputs.short_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy Static dist to Server via SSH (.pem)
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - name: Download built dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: saferound-dist
+          path: dist/
+
+      - name: Check deployment secrets
+        id: check_secrets
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_PATH" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "서버 배포 시크릿(DEPLOY_HOST, DEPLOY_USER, DEPLOY_PATH, DEPLOY_SSH_KEY)이 미등록되어 SSH 배포를 건너뜁니다."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sync static dist to target server
+        if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          SSH_PORT="${DEPLOY_PORT:-22}"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key.pem
+          chmod 600 ~/.ssh/deploy_key.pem
+
+          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$SSH_PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+          fi
+          chmod 644 ~/.ssh/known_hosts
+
+          ssh -i ~/.ssh/deploy_key.pem -p "$SSH_PORT" -o StrictHostKeyChecking=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p '${DEPLOY_PATH}'"
+
+          rsync -az --delete \
+            -e "ssh -i ~/.ssh/deploy_key.pem -p ${SSH_PORT} -o StrictHostKeyChecking=yes" \
+            dist/ "${DEPLOY_USER}@${DEPLOY_HOST}:${DEPLOY_PATH}/"
+
+      - name: Clean up temporary SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key.pem
